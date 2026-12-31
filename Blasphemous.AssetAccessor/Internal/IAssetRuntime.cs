@@ -4,20 +4,23 @@ namespace Blasphemous.AssetAccessor.Internal;
 
 internal interface IAssetRuntime
 {
-    RuntimeVisual[] DiscoverTextures();
+    RuntimeVisual[] DiscoverVisuals();
 
     bool IsAlive(Object resource);
 }
 
 internal sealed class RuntimeVisual
 {
-    public RuntimeVisual(Texture2D resource, string name)
+    public RuntimeVisual(VisualAssetKind kind, Object resource, string name)
     {
+        Kind = kind;
         Resource = resource;
         Name = name;
     }
 
-    public Texture2D Resource { get; }
+    public VisualAssetKind Kind { get; }
+
+    public Object Resource { get; }
 
     public string Name { get; }
 }

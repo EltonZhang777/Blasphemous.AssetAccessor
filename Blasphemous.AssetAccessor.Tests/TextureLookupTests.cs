@@ -196,7 +196,7 @@ public sealed class TextureLookupTests : IDisposable
     }
 
     [Fact]
-    public void LiveCacheEntryIsReusedWithLivenessCheckOnEveryCall()
+    public void LiveLookupRediscoversAndReturnsSameBorrowedTextureOnEveryCall()
     {
         Texture2D known = _runtime.AddTexture("Known");
         AssetAccessorService.Initialize(_runtime, _diagnostics, Thread.CurrentThread.ManagedThreadId);
@@ -208,9 +208,39 @@ public sealed class TextureLookupTests : IDisposable
         Assert.True(second.IsSuccess);
         Assert.True(ReferenceEquals(known, first.Value));
         Assert.True(ReferenceEquals(known, second.Value));
-        Assert.Equal(1, _runtime.DiscoveryCalls);
+        Assert.Equal(2, _runtime.DiscoveryCalls);
         Assert.Equal(2, _runtime.LivenessCalls);
         Assert.Empty(_diagnostics.Records);
+    }
+
+    [Fact]
+    public void LiveDuplicateAddedAfterCachedTextureLookupFailsAsAmbiguous()
+    {
+        Texture2D original = _runtime.AddTexture("Known");
+        AssetAccessorService.Initialize(_runtime, _diagnostics, Thread.CurrentThread.ManagedThreadId);
+        AssetResult<Texture2D> first = AssetAccessorApi.GetTexture("texture:Known");
+        Texture2D duplicate = _runtime.AddTexture("Known");
+
+        AssetResult<Texture2D> repeated = AssetAccessorApi.GetTexture("texture:Known");
+
+        Assert.True(first.IsSuccess);
+        Assert.True(ReferenceEquals(original, first.Value));
+        Assert.False(ReferenceEquals(original, duplicate));
+        Assert.False(repeated.IsSuccess);
+        Assert.Equal(AssetFailureReason.Ambiguous, repeated.FailureReason);
+        Assert.Null(repeated.Value);
+        Assert.Equal(2, _runtime.DiscoveryCalls);
+        DiagnosticRecord record = Assert.Single(_diagnostics.Records);
+        Assert.Equal(AssetFailureReason.Ambiguous, record.Reason);
+        Assert.Contains("Multiple live Texture2D candidates", record.Message);
+
+        _runtime.MarkDead(duplicate);
+        AssetResult<Texture2D> resolvedAgain = AssetAccessorApi.GetTexture("texture:Known");
+
+        Assert.True(resolvedAgain.IsSuccess);
+        Assert.True(ReferenceEquals(original, resolvedAgain.Value));
+        Assert.Equal(3, _runtime.DiscoveryCalls);
+        Assert.Single(_diagnostics.Records);
     }
 
     [Fact]
@@ -230,9 +260,15 @@ public sealed class TextureLookupTests : IDisposable
 
         _runtime.MarkDead(replacement);
         AssetResult<Texture2D> gone = AssetAccessorApi.GetTexture("texture:Known");
+        AssetResult<Texture2D> repeatedGone = AssetAccessorApi.GetTexture("texture:Known");
         Assert.False(gone.IsSuccess);
-        Assert.Equal(AssetFailureReason.Missing, gone.FailureReason);
-        Assert.Equal(3, _runtime.DiscoveryCalls);
+        Assert.Equal(AssetFailureReason.Unavailable, gone.FailureReason);
+        Assert.Equal(AssetFailureReason.Unavailable, repeatedGone.FailureReason);
+        Assert.Null(gone.Value);
+        Assert.Null(repeatedGone.Value);
+        Assert.Equal(4, _runtime.DiscoveryCalls);
+        Assert.Equal(2, _diagnostics.Records.Length);
+        Assert.All(_diagnostics.Records, record => Assert.Equal(AssetFailureReason.Unavailable, record.Reason));
     }
 
     [Fact]
@@ -250,6 +286,29 @@ public sealed class TextureLookupTests : IDisposable
         Assert.True(result.IsSuccess);
         Assert.True(ReferenceEquals(replacement, result.Value));
         Assert.Equal(2, _runtime.DiscoveryCalls);
+    }
+
+    [Fact]
+    public void CollectedTextureCacheEntryWithNoReplacementStaysUnavailable()
+    {
+        AssetAccessorService.Initialize(_runtime, _diagnostics, Thread.CurrentThread.ManagedThreadId);
+        WeakReference retained = ResolveAndReleaseStrongReference(_runtime);
+        _runtime.ClearCandidates();
+        CollectGarbage();
+        Assert.False(retained.IsAlive);
+
+        AssetResult<Texture2D> first = AssetAccessorApi.GetTexture("texture:Known");
+        AssetResult<Texture2D> second = AssetAccessorApi.GetTexture("texture:Known");
+
+        Assert.False(first.IsSuccess);
+        Assert.False(second.IsSuccess);
+        Assert.Equal(AssetFailureReason.Unavailable, first.FailureReason);
+        Assert.Equal(AssetFailureReason.Unavailable, second.FailureReason);
+        Assert.Null(first.Value);
+        Assert.Null(second.Value);
+        Assert.Equal(3, _runtime.DiscoveryCalls);
+        Assert.Equal(2, _diagnostics.Records.Length);
+        Assert.All(_diagnostics.Records, record => Assert.Equal(AssetFailureReason.Unavailable, record.Reason));
     }
 
     [Fact]
@@ -283,7 +342,7 @@ public sealed class TextureLookupTests : IDisposable
         Assert.False(result.IsSuccess);
         Assert.Equal(AssetFailureReason.BackendFailure, result.FailureReason);
         Assert.Null(result.Value);
-        Assert.Equal(1, _runtime.DiscoveryCalls);
+        Assert.Equal(2, _runtime.DiscoveryCalls);
         DiagnosticRecord record = Assert.Single(_diagnostics.Records);
         Assert.Equal(AssetFailureReason.BackendFailure, record.Reason);
         Assert.Contains("liveness failed", record.Message);
@@ -402,10 +461,15 @@ internal sealed class FakeAssetRuntime : IAssetRuntime
 {
     private readonly Dictionary<Texture2D, string> _textures =
         new Dictionary<Texture2D, string>(ReferenceComparer<Texture2D>.Instance);
-    private readonly HashSet<Texture2D> _dead = new HashSet<Texture2D>(ReferenceComparer<Texture2D>.Instance);
+    private readonly Dictionary<Sprite, string> _sprites =
+        new Dictionary<Sprite, string>(ReferenceComparer<Sprite>.Instance);
+    private readonly HashSet<UnityEngine.Object> _dead =
+        new HashSet<UnityEngine.Object>(ReferenceComparer<UnityEngine.Object>.Instance);
+    private readonly List<RuntimeVisual> _extraDiscoveries = new List<RuntimeVisual>();
 
     public int DiscoveryCalls { get; private set; }
     public int LivenessCalls { get; private set; }
+    public int CandidateCount => _textures.Count + _sprites.Count;
     public bool ThrowOnDiscovery { get; set; }
     public bool ThrowOnLiveness { get; set; }
 
@@ -416,18 +480,32 @@ internal sealed class FakeAssetRuntime : IAssetRuntime
         return texture;
     }
 
-    public void MarkDead(Texture2D texture)
+    public Sprite AddSprite(string name)
     {
-        _dead.Add(texture);
+        Sprite sprite = (Sprite)FormatterServices.GetUninitializedObject(typeof(Sprite));
+        _sprites.Add(sprite, name);
+        return sprite;
+    }
+
+    public void AddDiscoveryEntry(RuntimeVisual visual)
+    {
+        _extraDiscoveries.Add(visual);
+    }
+
+    public void MarkDead(UnityEngine.Object resource)
+    {
+        _dead.Add(resource);
     }
 
     public void ClearCandidates()
     {
         _textures.Clear();
+        _sprites.Clear();
         _dead.Clear();
+        _extraDiscoveries.Clear();
     }
 
-    public RuntimeVisual[] DiscoverTextures()
+    public RuntimeVisual[] DiscoverVisuals()
     {
         DiscoveryCalls++;
         if (ThrowOnDiscovery)
@@ -438,12 +516,15 @@ internal sealed class FakeAssetRuntime : IAssetRuntime
         List<RuntimeVisual> results = new List<RuntimeVisual>();
         foreach (KeyValuePair<Texture2D, string> pair in _textures)
         {
-            if (!_dead.Contains(pair.Key))
-            {
-                results.Add(new RuntimeVisual(pair.Key, pair.Value));
-            }
+            results.Add(new RuntimeVisual(VisualAssetKind.Texture, pair.Key, pair.Value));
         }
 
+        foreach (KeyValuePair<Sprite, string> pair in _sprites)
+        {
+            results.Add(new RuntimeVisual(VisualAssetKind.Sprite, pair.Key, pair.Value));
+        }
+
+        results.AddRange(_extraDiscoveries);
         return results.ToArray();
     }
 
@@ -455,7 +536,12 @@ internal sealed class FakeAssetRuntime : IAssetRuntime
             throw new InvalidOperationException("liveness failed");
         }
 
-        return resource is Texture2D texture && !_dead.Contains(texture);
+        if (resource is Texture2D texture)
+        {
+            return _textures.ContainsKey(texture) && !_dead.Contains(texture);
+        }
+
+        return resource is Sprite sprite && _sprites.ContainsKey(sprite) && !_dead.Contains(sprite);
     }
 }
 

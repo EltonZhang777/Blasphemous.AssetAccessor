@@ -15,8 +15,15 @@ internal sealed class AssetAccessorService
     private IAssetDiagnostics _diagnostics;
     private readonly int _mainThreadId;
     private readonly bool _preparedForUse;
-    private readonly Dictionary<string, WeakReference> _textureCache =
+
+    // Weak history of successfully resolved identifiers. Typed retrieval always rediscovers
+    // current candidates first; these entries only classify a missing result as unavailable.
+    private readonly Dictionary<string, WeakReference> _visualCache =
         new Dictionary<string, WeakReference>(StringComparer.Ordinal);
+
+    // Metadata-only tombstones for identifiers whose resolved object was unusable and removed.
+    private readonly HashSet<string> _unavailableVisuals =
+        new HashSet<string>(StringComparer.Ordinal);
     private bool _disposed;
 
     private AssetAccessorService(
@@ -87,9 +94,58 @@ internal sealed class AssetAccessorService
 
     internal AssetResult<Texture2D> GetTexture(string identifier)
     {
+        return GetVisual<Texture2D>(VisualAssetKind.Texture, identifier, "GetTexture");
+    }
+
+    internal AssetResult<Sprite> GetSprite(string identifier)
+    {
+        return GetVisual<Sprite>(VisualAssetKind.Sprite, identifier, "GetSprite");
+    }
+
+    internal AssetResult<VisualCatalogEntry[]> GetVisualCatalog()
+    {
+        return GetVisualCatalogCore("GetVisualCatalog", null, null);
+    }
+
+    internal AssetResult<VisualCatalogEntry[]> GetVisualCatalog(VisualAssetKind kind)
+    {
+        if (!IsDefinedVisualKind(kind))
+        {
+            string misuse = "GetVisualCatalog requires a defined VisualAssetKind value.";
+            ReportMisuse(misuse);
+            throw new ArgumentOutOfRangeException(nameof(kind), kind, misuse);
+        }
+
+        return GetVisualCatalogCore("GetVisualCatalog", kind, null);
+    }
+
+    internal AssetResult<VisualCatalogEntry[]> SearchVisualCatalog(
+        string textFilter,
+        VisualAssetKind? kindFilter)
+    {
+        if (textFilter == null)
+        {
+            string misuse = "SearchVisualCatalog requires a non-null textFilter.";
+            ReportMisuse(misuse);
+            throw new ArgumentNullException(nameof(textFilter), misuse);
+        }
+
+        if (kindFilter.HasValue && !IsDefinedVisualKind(kindFilter.Value))
+        {
+            string misuse = "SearchVisualCatalog requires a defined VisualAssetKind value when a kind filter is supplied.";
+            ReportMisuse(misuse);
+            throw new ArgumentOutOfRangeException(nameof(kindFilter), kindFilter, misuse);
+        }
+
+        return GetVisualCatalogCore("SearchVisualCatalog", kindFilter, textFilter);
+    }
+
+    private AssetResult<T> GetVisual<T>(VisualAssetKind kind, string identifier, string operation)
+        where T : UnityEngine.Object
+    {
         if (identifier == null)
         {
-            string misuse = "GetTexture requires a non-null identifier.";
+            string misuse = operation + " requires a non-null identifier.";
             ReportMisuse(misuse);
             throw new ArgumentNullException(nameof(identifier), misuse);
         }
@@ -97,65 +153,47 @@ internal sealed class AssetAccessorService
         AssetFailureReason availability = GetAvailabilityFailure();
         if (availability != AssetFailureReason.None)
         {
-            return Failure<Texture2D>("GetTexture", availability, GetAvailabilityDetail());
+            return Failure<T>(operation, availability, GetAvailabilityDetail());
         }
 
-        const string expectedPrefix = "texture:";
+        string expectedPrefix = GetVisualPrefix(kind);
         if (!identifier.StartsWith(expectedPrefix, StringComparison.Ordinal)
             || identifier.Length == expectedPrefix.Length)
         {
-            return Failure<Texture2D>(
-                "GetTexture",
+            return Failure<T>(
+                operation,
                 AssetFailureReason.InvalidIdentifier,
-                "Identifier '" + identifier + "' must be a non-empty payload after the exact prefix 'texture:'.");
+                "Identifier '" + identifier + "' must be a non-empty payload after the exact prefix '" + expectedPrefix + "'.");
         }
 
         string name = identifier.Substring(expectedPrefix.Length);
-        if (TryGetCachedTexture(name, out Texture2D cached, out string cacheFailure))
-        {
-            return AssetResult<Texture2D>.Success(cached);
-        }
-
-        if (cacheFailure != null)
-        {
-            return Failure<Texture2D>("GetTexture", AssetFailureReason.BackendFailure, cacheFailure);
-        }
-
-        RuntimeVisual[] discovered;
-        try
-        {
-            discovered = _runtime.DiscoverTextures();
-        }
-        catch (Exception exception)
-        {
-            return Failure<Texture2D>(
-                "GetTexture",
-                AssetFailureReason.BackendFailure,
-                "Texture discovery failed with " + exception.GetType().Name + ": " + exception.Message);
-        }
-
+        RuntimeVisual[] discovered = DiscoverVisuals(out AssetFailureReason discoveryFailure, out string discoveryDetail);
         if (discovered == null)
         {
-            return Failure<Texture2D>(
-                "GetTexture",
-                AssetFailureReason.BackendFailure,
-                "Texture discovery returned no result collection.");
+            return Failure<T>(operation, discoveryFailure, discoveryDetail);
         }
 
-        Texture2D selected = null;
+        T selected = null;
         int matches = 0;
         foreach (RuntimeVisual visual in discovered)
         {
             if (visual == null
+                || visual.Kind != kind
                 || ReferenceEquals(visual.Resource, null)
                 || !string.Equals(visual.Name, name, StringComparison.Ordinal))
             {
                 continue;
             }
 
+            T typed = visual.Resource as T;
+            if (ReferenceEquals(typed, null))
+            {
+                continue;
+            }
+
             if (!TryCheckLiveness(visual.Resource, out bool alive, out string livenessFailure))
             {
-                return Failure<Texture2D>("GetTexture", AssetFailureReason.BackendFailure, livenessFailure);
+                return Failure<T>(operation, AssetFailureReason.BackendFailure, livenessFailure);
             }
 
             if (!alive)
@@ -163,12 +201,12 @@ internal sealed class AssetAccessorService
                 continue;
             }
 
-            matches++;
             if (ReferenceEquals(selected, null))
             {
-                selected = visual.Resource;
+                selected = typed;
+                matches = 1;
             }
-            else if (!ReferenceEquals(selected, visual.Resource))
+            else if (!ReferenceEquals(selected, typed))
             {
                 selected = null;
                 matches = 2;
@@ -176,61 +214,173 @@ internal sealed class AssetAccessorService
             }
         }
 
+        string typeName = GetVisualTypeName(kind);
         if (matches == 0)
         {
-            _textureCache.Remove(name);
-            return Failure<Texture2D>(
-                "GetTexture",
+            if (TryIdentifyUnavailableVisual<T>(identifier, out string livenessFailure))
+            {
+                return Failure<T>(
+                    operation,
+                    AssetFailureReason.Unavailable,
+                    "Previously resolved " + typeName + " for identifier '" + identifier + "' is no longer usable and no live replacement exists.");
+            }
+
+            if (livenessFailure != null)
+            {
+                return Failure<T>(operation, AssetFailureReason.BackendFailure, livenessFailure);
+            }
+
+            return Failure<T>(
+                operation,
                 AssetFailureReason.Missing,
-                "No live Texture2D matches identifier '" + identifier + "'.");
+                "No live " + typeName + " matches identifier '" + identifier + "'.");
         }
 
         if (matches > 1)
         {
-            _textureCache.Remove(name);
-            return Failure<Texture2D>(
-                "GetTexture",
+            return Failure<T>(
+                operation,
                 AssetFailureReason.Ambiguous,
-                "Multiple live Texture2D candidates match identifier '" + identifier + "'.");
+                "Multiple live " + typeName + " candidates match identifier '" + identifier + "'.");
         }
 
-        _textureCache[name] = new WeakReference(selected);
-        return AssetResult<Texture2D>.Success(selected);
+        _visualCache[identifier] = new WeakReference(selected);
+        _unavailableVisuals.Remove(identifier);
+        return AssetResult<T>.Success(selected);
     }
 
-    private bool TryGetCachedTexture(string name, out Texture2D cached, out string failure)
+    private AssetResult<VisualCatalogEntry[]> GetVisualCatalogCore(
+        string operation,
+        VisualAssetKind? kindFilter,
+        string textFilter)
     {
-        cached = null;
+        AssetFailureReason availability = GetAvailabilityFailure();
+        if (availability != AssetFailureReason.None)
+        {
+            return Failure<VisualCatalogEntry[]>(operation, availability, GetAvailabilityDetail());
+        }
+
+        RuntimeVisual[] discovered = DiscoverVisuals(out AssetFailureReason discoveryFailure, out string discoveryDetail);
+        if (discovered == null)
+        {
+            return Failure<VisualCatalogEntry[]>(operation, discoveryFailure, discoveryDetail);
+        }
+
+        Dictionary<string, CatalogAccumulator> groups =
+            new Dictionary<string, CatalogAccumulator>(StringComparer.Ordinal);
+        foreach (RuntimeVisual visual in discovered)
+        {
+            if (visual == null
+                || (kindFilter.HasValue && visual.Kind != kindFilter.Value)
+                || !IsDefinedVisualKind(visual.Kind)
+                || ReferenceEquals(visual.Resource, null)
+                || !IsExpectedVisualResource(visual.Kind, visual.Resource)
+                || string.IsNullOrEmpty(visual.Name))
+            {
+                continue;
+            }
+
+            string identifier = GetVisualPrefix(visual.Kind) + visual.Name;
+            if (textFilter != null && identifier.IndexOf(textFilter, StringComparison.Ordinal) < 0)
+            {
+                continue;
+            }
+
+            if (!TryCheckLiveness(visual.Resource, out bool alive, out string livenessFailure))
+            {
+                return Failure<VisualCatalogEntry[]>(operation, AssetFailureReason.BackendFailure, livenessFailure);
+            }
+
+            if (!alive)
+            {
+                continue;
+            }
+
+            if (groups.TryGetValue(identifier, out CatalogAccumulator existing))
+            {
+                if (!ReferenceEquals(existing.Resource, visual.Resource))
+                {
+                    existing.IsAmbiguous = true;
+                }
+            }
+            else
+            {
+                groups.Add(identifier, new CatalogAccumulator(visual.Kind, identifier, visual.Resource));
+            }
+        }
+
+        List<VisualCatalogEntry> entries = new List<VisualCatalogEntry>(groups.Count);
+        foreach (CatalogAccumulator group in groups.Values)
+        {
+            entries.Add(new VisualCatalogEntry(group.Kind, group.Identifier, group.IsAmbiguous));
+        }
+
+        entries.Sort(CompareCatalogEntries);
+        return AssetResult<VisualCatalogEntry[]>.Success(entries.ToArray());
+    }
+
+    private bool TryIdentifyUnavailableVisual<T>(string identifier, out string failure)
+        where T : UnityEngine.Object
+    {
         failure = null;
-        if (!_textureCache.TryGetValue(name, out WeakReference entry))
+        if (_unavailableVisuals.Contains(identifier))
+        {
+            return true;
+        }
+
+        if (!_visualCache.TryGetValue(identifier, out WeakReference entry))
         {
             return false;
         }
 
-        cached = entry.Target as Texture2D;
+        T cached = entry.Target as T;
         if (ReferenceEquals(cached, null))
         {
-            _textureCache.Remove(name);
-            cached = null;
-            return false;
+            _visualCache.Remove(identifier);
+            _unavailableVisuals.Add(identifier);
+            return true;
         }
 
         if (!TryCheckLiveness(cached, out bool alive, out string livenessFailure))
         {
-            _textureCache.Remove(name);
-            cached = null;
             failure = livenessFailure;
             return false;
         }
 
         if (alive)
         {
-            return true;
+            return false;
         }
 
-        _textureCache.Remove(name);
-        cached = null;
-        return false;
+        _visualCache.Remove(identifier);
+        _unavailableVisuals.Add(identifier);
+        return true;
+    }
+
+    private RuntimeVisual[] DiscoverVisuals(out AssetFailureReason failureReason, out string failureDetail)
+    {
+        failureReason = AssetFailureReason.None;
+        failureDetail = null;
+        RuntimeVisual[] discovered;
+        try
+        {
+            discovered = _runtime.DiscoverVisuals();
+        }
+        catch (Exception exception)
+        {
+            failureReason = AssetFailureReason.BackendFailure;
+            failureDetail = "Visual discovery failed with " + exception.GetType().Name + ": " + exception.Message;
+            return null;
+        }
+
+        if (discovered == null)
+        {
+            failureReason = AssetFailureReason.BackendFailure;
+            failureDetail = "Visual discovery returned no result collection.";
+            return null;
+        }
+
+        return discovered;
     }
 
     private bool TryCheckLiveness(UnityEngine.Object resource, out bool alive, out string failure)
@@ -269,6 +419,55 @@ internal sealed class AssetAccessorService
         return "The service is unavailable before initialization or after disposal, or the caller is not on the Unity main thread.";
     }
 
+    private static bool IsDefinedVisualKind(VisualAssetKind kind)
+    {
+        return kind == VisualAssetKind.Sprite || kind == VisualAssetKind.Texture;
+    }
+
+    private static string GetVisualPrefix(VisualAssetKind kind)
+    {
+        switch (kind)
+        {
+            case VisualAssetKind.Sprite:
+                return "sprite:";
+            case VisualAssetKind.Texture:
+                return "texture:";
+            default:
+                throw new ArgumentOutOfRangeException(nameof(kind), kind, "Undefined visual asset kind.");
+        }
+    }
+
+    private static string GetVisualTypeName(VisualAssetKind kind)
+    {
+        return kind == VisualAssetKind.Sprite ? "Sprite" : "Texture2D";
+    }
+
+    private static bool IsExpectedVisualResource(VisualAssetKind kind, UnityEngine.Object resource)
+    {
+        if (kind == VisualAssetKind.Sprite)
+        {
+            return resource is Sprite;
+        }
+
+        if (kind == VisualAssetKind.Texture)
+        {
+            return resource is Texture2D;
+        }
+
+        return false;
+    }
+
+    private static int CompareCatalogEntries(VisualCatalogEntry left, VisualCatalogEntry right)
+    {
+        int kindComparison = string.CompareOrdinal(GetVisualPrefix(left.Kind), GetVisualPrefix(right.Kind));
+        if (kindComparison != 0)
+        {
+            return kindComparison;
+        }
+
+        return string.CompareOrdinal(left.Identifier, right.Identifier);
+    }
+
     private AssetResult<T> Failure<T>(string operation, AssetFailureReason reason, string detail)
     {
         string diagnostic = operation + " failed (" + reason + "): " + detail;
@@ -303,6 +502,25 @@ internal sealed class AssetAccessorService
     private void DisposeCore()
     {
         _disposed = true;
-        _textureCache.Clear();
+        _visualCache.Clear();
+        _unavailableVisuals.Clear();
+    }
+
+    private sealed class CatalogAccumulator
+    {
+        public CatalogAccumulator(VisualAssetKind kind, string identifier, UnityEngine.Object resource)
+        {
+            Kind = kind;
+            Identifier = identifier;
+            Resource = resource;
+        }
+
+        public VisualAssetKind Kind { get; }
+
+        public string Identifier { get; }
+
+        public UnityEngine.Object Resource { get; }
+
+        public bool IsAmbiguous { get; set; }
     }
 }
