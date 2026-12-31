@@ -399,3 +399,10 @@ FodyWeavers.xsd
 
 # JetBrains Rider
 *.sln.iml
+
+# Local development and agent state
+.wt/
+tmp/
+AGENTS.local.md
+.serena/
+docs/handoff/
