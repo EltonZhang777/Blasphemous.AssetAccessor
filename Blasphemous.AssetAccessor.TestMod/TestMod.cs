@@ -6,7 +6,7 @@ using UnityEngine.UI;
 
 namespace Blasphemous.AssetAccessor.TestMod;
 
-internal sealed class TestMod : BlasMod
+internal sealed partial class TestMod : BlasMod
 {
     private const int MaxStartupFrames = 1800;
     private const int SettleFramesAfterLevelLoad = 20;
@@ -31,6 +31,8 @@ internal sealed class TestMod : BlasMod
 
     protected override void OnLevelLoaded(string oldLevel, string newLevel)
     {
+        OnAudioSmokeLevelLoaded(newLevel);
+
         if (_smokeFinished)
         {
             return;
@@ -43,6 +45,8 @@ internal sealed class TestMod : BlasMod
 
     protected override void OnUpdate()
     {
+        UpdateAudioSmoke();
+
         if (_overlayRoot != null)
         {
             _presentedFrames++;
@@ -95,6 +99,8 @@ internal sealed class TestMod : BlasMod
 
     protected override void OnDispose()
     {
+        DisposeAudioSmoke();
+
         if (_overlayRoot != null)
         {
             UnityEngine.Object.Destroy(_overlayRoot);

@@ -24,6 +24,11 @@ internal sealed class AssetAccessorService
     // Metadata-only tombstones for identifiers whose resolved object was unusable and removed.
     private readonly HashSet<string> _unavailableVisuals =
         new HashSet<string>(StringComparer.Ordinal);
+
+    // Audio resources belong to one loaded bank generation. Keeping the last resolved
+    // generation lets a missing event distinguish a never-seen path from a stale resolution.
+    private readonly Dictionary<string, RuntimeAudioEvent> _audioResolutions =
+        new Dictionary<string, RuntimeAudioEvent>(StringComparer.Ordinal);
     private bool _disposed;
 
     private AssetAccessorService(
@@ -102,6 +107,125 @@ internal sealed class AssetAccessorService
         return GetVisual<Sprite>(VisualAssetKind.Sprite, identifier, "GetSprite");
     }
 
+    internal AssetResult<AudioEventResource> GetAudioEvent(string identifier)
+    {
+        const string operation = "GetAudioEvent";
+        if (identifier == null)
+        {
+            string misuse = operation + " requires a non-null identifier.";
+            ReportMisuse(misuse);
+            throw new ArgumentNullException(nameof(identifier), misuse);
+        }
+
+        AssetFailureReason availability = GetAvailabilityFailure();
+        if (availability != AssetFailureReason.None)
+        {
+            return Failure<AudioEventResource>(operation, availability, GetAvailabilityDetail());
+        }
+
+        if (!AudioEventIdentifiers.TryParseIdentifier(identifier, out string eventPath))
+        {
+            return Failure<AudioEventResource>(
+                operation,
+                AssetFailureReason.InvalidIdentifier,
+                "Identifier '" + identifier + "' must use the exact prefix 'fmod-event:' followed by a valid FMOD event path beginning 'event:/'.");
+        }
+
+        RuntimeAudioEvent[] discovered = DiscoverAudioEvents(out AssetFailureReason discoveryFailure, out string discoveryDetail);
+        if (discovered == null)
+        {
+            return Failure<AudioEventResource>(operation, discoveryFailure, discoveryDetail);
+        }
+
+        RuntimeAudioEvent selected = null;
+        int matches = 0;
+        foreach (RuntimeAudioEvent audioEvent in discovered)
+        {
+            if (!IsUsableAudioEvent(audioEvent)
+                || !string.Equals(audioEvent.EventPath, eventPath, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (selected == null)
+            {
+                selected = audioEvent;
+                matches = 1;
+            }
+            else if (!IsSameLoadedEvent(selected, audioEvent))
+            {
+                selected = null;
+                matches = 2;
+                break;
+            }
+        }
+
+        if (matches == 0)
+        {
+            if (_audioResolutions.ContainsKey(identifier))
+            {
+                return Failure<AudioEventResource>(
+                    operation,
+                    AssetFailureReason.Unavailable,
+                    "Previously resolved FMOD event for identifier '" + identifier + "' belongs to a bank generation that is no longer loaded.");
+            }
+
+            return Failure<AudioEventResource>(
+                operation,
+                AssetFailureReason.Missing,
+                "No currently loaded FMOD event matches identifier '" + identifier + "'.");
+        }
+
+        if (matches > 1)
+        {
+            return Failure<AudioEventResource>(
+                operation,
+                AssetFailureReason.Ambiguous,
+                "Multiple distinct loaded FMOD events match identifier '" + identifier + "'.");
+        }
+
+        _audioResolutions[identifier] = selected;
+        return AssetResult<AudioEventResource>.Success(
+            new AudioEventResource(this, identifier, selected));
+    }
+
+    internal AssetResult<AudioEventMetadata> GetAudioEventMetadata(AudioEventResource resource)
+    {
+        const string operation = "GetAudioEventMetadata";
+        if (resource == null)
+        {
+            throw new ArgumentNullException(nameof(resource));
+        }
+
+        AssetFailureReason availability = GetAvailabilityFailure();
+        if (availability != AssetFailureReason.None)
+        {
+            return Failure<AudioEventMetadata>(operation, availability, GetAvailabilityDetail());
+        }
+
+        RuntimeAudioEvent[] discovered = DiscoverAudioEvents(out AssetFailureReason discoveryFailure, out string discoveryDetail);
+        if (discovered == null)
+        {
+            return Failure<AudioEventMetadata>(operation, discoveryFailure, discoveryDetail);
+        }
+
+        RuntimeAudioEvent resolved = resource.RuntimeEvent;
+        foreach (RuntimeAudioEvent audioEvent in discovered)
+        {
+            if (IsUsableAudioEvent(audioEvent)
+                && string.Equals(audioEvent.EventPath, resolved.EventPath, StringComparison.Ordinal)
+                && IsSameLoadedEvent(resolved, audioEvent))
+            {
+                return AssetResult<AudioEventMetadata>.Success(resolved.Metadata);
+            }
+        }
+
+        return Failure<AudioEventMetadata>(
+            operation,
+            AssetFailureReason.Unavailable,
+            "FMOD event '" + resource.Identifier + "' belongs to a bank generation that is no longer loaded.");
+    }
+
     internal AssetResult<VisualCatalogEntry[]> GetVisualCatalog()
     {
         return GetVisualCatalogCore("GetVisualCatalog", null, null);
@@ -138,6 +262,44 @@ internal sealed class AssetAccessorService
         }
 
         return GetVisualCatalogCore("SearchVisualCatalog", kindFilter, textFilter);
+    }
+
+    internal AssetResult<AssetCatalogEntry[]> GetCatalog()
+    {
+        return GetCatalogCore("GetCatalog", null, null);
+    }
+
+    internal AssetResult<AssetCatalogEntry[]> GetCatalog(AssetKind kind)
+    {
+        if (!IsDefinedAssetKind(kind))
+        {
+            string misuse = "GetCatalog requires a defined AssetKind value.";
+            ReportMisuse(misuse);
+            throw new ArgumentOutOfRangeException(nameof(kind), kind, misuse);
+        }
+
+        return GetCatalogCore("GetCatalog", kind, null);
+    }
+
+    internal AssetResult<AssetCatalogEntry[]> SearchCatalog(
+        string textFilter,
+        AssetKind? kindFilter)
+    {
+        if (textFilter == null)
+        {
+            string misuse = "SearchCatalog requires a non-null textFilter.";
+            ReportMisuse(misuse);
+            throw new ArgumentNullException(nameof(textFilter), misuse);
+        }
+
+        if (kindFilter.HasValue && !IsDefinedAssetKind(kindFilter.Value))
+        {
+            string misuse = "SearchCatalog requires a defined AssetKind value when a kind filter is supplied.";
+            ReportMisuse(misuse);
+            throw new ArgumentOutOfRangeException(nameof(kindFilter), kindFilter, misuse);
+        }
+
+        return GetCatalogCore("SearchCatalog", kindFilter, textFilter);
     }
 
     private AssetResult<T> GetVisual<T>(VisualAssetKind kind, string identifier, string operation)
@@ -319,6 +481,140 @@ internal sealed class AssetAccessorService
         return AssetResult<VisualCatalogEntry[]>.Success(entries.ToArray());
     }
 
+    private AssetResult<AssetCatalogEntry[]> GetCatalogCore(
+        string operation,
+        AssetKind? kindFilter,
+        string textFilter)
+    {
+        AssetFailureReason availability = GetAvailabilityFailure();
+        if (availability != AssetFailureReason.None)
+        {
+            return Failure<AssetCatalogEntry[]>(operation, availability, GetAvailabilityDetail());
+        }
+
+        bool includeVisuals = !kindFilter.HasValue || kindFilter.Value != AssetKind.AudioEvent;
+        bool includeAudio = !kindFilter.HasValue || kindFilter.Value == AssetKind.AudioEvent;
+        RuntimeVisual[] visuals = null;
+        RuntimeAudioEvent[] audioEvents = null;
+        if (includeVisuals)
+        {
+            visuals = DiscoverVisuals(out AssetFailureReason visualFailure, out string visualDetail);
+            if (visuals == null)
+            {
+                return Failure<AssetCatalogEntry[]>(operation, visualFailure, visualDetail);
+            }
+        }
+
+        if (includeAudio)
+        {
+            audioEvents = DiscoverAudioEvents(out AssetFailureReason audioFailure, out string audioDetail);
+            if (audioEvents == null)
+            {
+                return Failure<AssetCatalogEntry[]>(operation, audioFailure, audioDetail);
+            }
+        }
+
+        Dictionary<string, AssetCatalogAccumulator> groups =
+            new Dictionary<string, AssetCatalogAccumulator>(StringComparer.Ordinal);
+        if (visuals != null)
+        {
+            foreach (RuntimeVisual visual in visuals)
+            {
+                if (visual == null
+                    || !IsDefinedVisualKind(visual.Kind)
+                    || ReferenceEquals(visual.Resource, null)
+                    || !IsExpectedVisualResource(visual.Kind, visual.Resource)
+                    || string.IsNullOrEmpty(visual.Name))
+                {
+                    continue;
+                }
+
+                AssetKind kind = visual.Kind == VisualAssetKind.Sprite
+                    ? AssetKind.Sprite
+                    : AssetKind.Texture;
+                if (kindFilter.HasValue && kind != kindFilter.Value)
+                {
+                    continue;
+                }
+
+                string identifier = GetVisualPrefix(visual.Kind) + visual.Name;
+                if (textFilter != null && identifier.IndexOf(textFilter, StringComparison.Ordinal) < 0)
+                {
+                    continue;
+                }
+
+                if (!TryCheckLiveness(visual.Resource, out bool alive, out string livenessFailure))
+                {
+                    return Failure<AssetCatalogEntry[]>(operation, AssetFailureReason.BackendFailure, livenessFailure);
+                }
+
+                if (!alive)
+                {
+                    continue;
+                }
+
+                if (groups.TryGetValue(identifier, out AssetCatalogAccumulator existingVisual))
+                {
+                    if (!ReferenceEquals(existingVisual.VisualResource, visual.Resource))
+                    {
+                        existingVisual.IsAmbiguous = true;
+                    }
+                }
+                else
+                {
+                    groups.Add(
+                        identifier,
+                        new AssetCatalogAccumulator(kind, identifier, visual.Resource, null));
+                }
+            }
+        }
+
+        if (audioEvents != null)
+        {
+            foreach (RuntimeAudioEvent audioEvent in audioEvents)
+            {
+                if (!IsUsableAudioEvent(audioEvent))
+                {
+                    continue;
+                }
+
+                if (kindFilter.HasValue && kindFilter.Value != AssetKind.AudioEvent)
+                {
+                    continue;
+                }
+
+                string identifier = AudioEventIdentifiers.GetIdentifier(audioEvent.EventPath);
+                if (textFilter != null && identifier.IndexOf(textFilter, StringComparison.Ordinal) < 0)
+                {
+                    continue;
+                }
+
+                if (groups.TryGetValue(identifier, out AssetCatalogAccumulator existingAudio))
+                {
+                    if (!IsSameLoadedEvent(existingAudio.AudioEvent, audioEvent))
+                    {
+                        existingAudio.IsAmbiguous = true;
+                    }
+                }
+                else
+                {
+                    groups.Add(
+                        identifier,
+                        new AssetCatalogAccumulator(AssetKind.AudioEvent, identifier, null, audioEvent));
+                }
+            }
+        }
+
+        List<AssetCatalogEntry> entries = new List<AssetCatalogEntry>(groups.Count);
+        foreach (AssetCatalogAccumulator group in groups.Values)
+        {
+            entries.Add(new AssetCatalogEntry(group.Kind, group.Identifier, group.IsAmbiguous));
+        }
+
+        entries.Sort(CompareAssetCatalogEntries);
+        return AssetResult<AssetCatalogEntry[]>.Success(entries.ToArray());
+    }
+
     private bool TryIdentifyUnavailableVisual<T>(string identifier, out string failure)
         where T : UnityEngine.Object
     {
@@ -383,6 +679,47 @@ internal sealed class AssetAccessorService
         return discovered;
     }
 
+    private RuntimeAudioEvent[] DiscoverAudioEvents(out AssetFailureReason failureReason, out string failureDetail)
+    {
+        failureReason = AssetFailureReason.None;
+        failureDetail = null;
+        RuntimeAudioEvent[] discovered;
+        try
+        {
+            discovered = _runtime.DiscoverAudioEvents();
+        }
+        catch (Exception exception)
+        {
+            failureReason = AssetFailureReason.BackendFailure;
+            failureDetail = "Audio event discovery failed with " + exception.GetType().Name + ": " + exception.Message;
+            return null;
+        }
+
+        if (discovered == null)
+        {
+            failureReason = AssetFailureReason.BackendFailure;
+            failureDetail = "Audio event discovery returned no result collection.";
+            return null;
+        }
+
+        return discovered;
+    }
+
+    private static bool IsUsableAudioEvent(RuntimeAudioEvent audioEvent)
+    {
+        return audioEvent != null
+            && AudioEventIdentifiers.IsValidEventPath(audioEvent.EventPath)
+            && audioEvent.EventIdentity != null
+            && audioEvent.BankGeneration != null
+            && audioEvent.Metadata != null;
+    }
+
+    private static bool IsSameLoadedEvent(RuntimeAudioEvent left, RuntimeAudioEvent right)
+    {
+        return ReferenceEquals(left.BankGeneration, right.BankGeneration)
+            && Equals(left.EventIdentity, right.EventIdentity);
+    }
+
     private bool TryCheckLiveness(UnityEngine.Object resource, out bool alive, out string failure)
     {
         try
@@ -424,6 +761,13 @@ internal sealed class AssetAccessorService
         return kind == VisualAssetKind.Sprite || kind == VisualAssetKind.Texture;
     }
 
+    private static bool IsDefinedAssetKind(AssetKind kind)
+    {
+        return kind == AssetKind.AudioEvent
+            || kind == AssetKind.Sprite
+            || kind == AssetKind.Texture;
+    }
+
     private static string GetVisualPrefix(VisualAssetKind kind)
     {
         switch (kind)
@@ -434,6 +778,21 @@ internal sealed class AssetAccessorService
                 return "texture:";
             default:
                 throw new ArgumentOutOfRangeException(nameof(kind), kind, "Undefined visual asset kind.");
+        }
+    }
+
+    private static string GetAssetPrefix(AssetKind kind)
+    {
+        switch (kind)
+        {
+            case AssetKind.AudioEvent:
+                return AudioEventIdentifiers.IdentifierPrefix;
+            case AssetKind.Sprite:
+                return GetVisualPrefix(VisualAssetKind.Sprite);
+            case AssetKind.Texture:
+                return GetVisualPrefix(VisualAssetKind.Texture);
+            default:
+                throw new ArgumentOutOfRangeException(nameof(kind), kind, "Undefined asset kind.");
         }
     }
 
@@ -460,6 +819,17 @@ internal sealed class AssetAccessorService
     private static int CompareCatalogEntries(VisualCatalogEntry left, VisualCatalogEntry right)
     {
         int kindComparison = string.CompareOrdinal(GetVisualPrefix(left.Kind), GetVisualPrefix(right.Kind));
+        if (kindComparison != 0)
+        {
+            return kindComparison;
+        }
+
+        return string.CompareOrdinal(left.Identifier, right.Identifier);
+    }
+
+    private static int CompareAssetCatalogEntries(AssetCatalogEntry left, AssetCatalogEntry right)
+    {
+        int kindComparison = string.CompareOrdinal(GetAssetPrefix(left.Kind), GetAssetPrefix(right.Kind));
         if (kindComparison != 0)
         {
             return kindComparison;
@@ -504,6 +874,7 @@ internal sealed class AssetAccessorService
         _disposed = true;
         _visualCache.Clear();
         _unavailableVisuals.Clear();
+        _audioResolutions.Clear();
     }
 
     private sealed class CatalogAccumulator
@@ -520,6 +891,31 @@ internal sealed class AssetAccessorService
         public string Identifier { get; }
 
         public UnityEngine.Object Resource { get; }
+
+        public bool IsAmbiguous { get; set; }
+    }
+
+    private sealed class AssetCatalogAccumulator
+    {
+        public AssetCatalogAccumulator(
+            AssetKind kind,
+            string identifier,
+            UnityEngine.Object visualResource,
+            RuntimeAudioEvent audioEvent)
+        {
+            Kind = kind;
+            Identifier = identifier;
+            VisualResource = visualResource;
+            AudioEvent = audioEvent;
+        }
+
+        public AssetKind Kind { get; }
+
+        public string Identifier { get; }
+
+        public UnityEngine.Object VisualResource { get; }
+
+        public RuntimeAudioEvent AudioEvent { get; }
 
         public bool IsAmbiguous { get; set; }
     }

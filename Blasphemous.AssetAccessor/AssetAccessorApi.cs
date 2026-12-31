@@ -59,6 +59,33 @@ public static class AssetAccessorApi
     }
 
     /// <summary>
+    /// Resolves one currently loaded FMOD Studio event by its exact
+    /// <c>fmod-event:&lt;eventPath&gt;</c> identifier.
+    /// </summary>
+    /// <remarks>
+    /// Each call rediscovers events in every currently loaded FMOD bank without loading,
+    /// unloading, or modifying any bank. Only event paths beginning with <c>event:/</c> are
+    /// addressable. A path present in more than one distinct loaded bank generation fails with
+    /// <see cref="AssetFailureReason.Ambiguous"/>. A path that was successfully resolved before
+    /// but is no longer loaded fails with <see cref="AssetFailureReason.Unavailable"/>.
+    /// </remarks>
+    /// <param name="identifier">
+    /// A case-sensitive, type-qualified identifier whose event path is used verbatim after
+    /// exact prefix validation. After the <c>fmod-event:</c> prefix, the path must begin with
+    /// <c>event:/</c>, contain only non-empty <c>/</c>-separated segments with no leading or
+    /// trailing whitespace in any segment, and contain no control characters.
+    /// </param>
+    /// <returns>
+    /// A reusable resource bound to the current loaded bank generation, or a deterministic
+    /// failure result.
+    /// </returns>
+    /// <exception cref="ArgumentNullException"><paramref name="identifier"/> is null.</exception>
+    public static AssetResult<AudioEventResource> GetAudioEvent(string identifier)
+    {
+        return AssetAccessorService.Current.GetAudioEvent(identifier);
+    }
+
+    /// <summary>
     /// Enumerates a deterministic snapshot of every addressable live visual resource.
     /// </summary>
     /// <remarks>
@@ -117,5 +144,69 @@ public static class AssetAccessorApi
         VisualAssetKind? kindFilter = null)
     {
         return AssetAccessorService.Current.SearchVisualCatalog(textFilter, kindFilter);
+    }
+
+    /// <summary>
+    /// Enumerates a deterministic snapshot of every addressable loaded audio event and live
+    /// visual resource.
+    /// </summary>
+    /// <remarks>
+    /// Entries are grouped by canonical identifier and ordered by kind prefix
+    /// (<c>fmod-event:</c>, <c>sprite:</c>, <c>texture:</c>) and then by identifier using ordinal
+    /// string ordering. Audio events are discovered only in already loaded FMOD banks. The
+    /// operation never loads, unloads, or otherwise changes a bank, file, scene, or asset, and
+    /// it does not filter by provenance. No resource handles are retained by the snapshot.
+    /// </remarks>
+    /// <returns>
+    /// A snapshot of grouped catalog entries, or a deterministic failure result.
+    /// </returns>
+    public static AssetResult<AssetCatalogEntry[]> GetCatalog()
+    {
+        return AssetAccessorService.Current.GetCatalog();
+    }
+
+    /// <summary>
+    /// Enumerates a deterministic snapshot of addressable resources of one kind.
+    /// </summary>
+    /// <param name="kind">The resource kind to include.</param>
+    /// <returns>
+    /// A snapshot containing only entries of <paramref name="kind"/>, ordered by identifier
+    /// using ordinal string ordering, or a deterministic failure result.
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="kind"/> is not a defined <see cref="AssetKind"/> value.
+    /// </exception>
+    public static AssetResult<AssetCatalogEntry[]> GetCatalog(AssetKind kind)
+    {
+        return AssetAccessorService.Current.GetCatalog(kind);
+    }
+
+    /// <summary>
+    /// Searches the unified catalog by canonical identifier text and optional resource kind.
+    /// </summary>
+    /// <param name="textFilter">
+    /// A required, non-null ordinal substring of the canonical identifier. Matching is
+    /// case-sensitive and never trims, case-folds, or normalizes the text. An empty string matches
+    /// every entry allowed by <paramref name="kindFilter"/>. Matching never changes the canonical
+    /// identifiers in the returned entries.
+    /// </param>
+    /// <param name="kindFilter">
+    /// An optional kind filter; null includes audio events and every visual kind.
+    /// </param>
+    /// <returns>
+    /// A deterministic snapshot of matching grouped entries, or a deterministic failure result.
+    /// Searching never changes availability and does not load, unload, or modify banks, files,
+    /// scenes, or assets.
+    /// </returns>
+    /// <exception cref="ArgumentNullException"><paramref name="textFilter"/> is null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="kindFilter"/> is present but is not a defined <see cref="AssetKind"/>
+    /// value.
+    /// </exception>
+    public static AssetResult<AssetCatalogEntry[]> SearchCatalog(
+        string textFilter,
+        AssetKind? kindFilter = null)
+    {
+        return AssetAccessorService.Current.SearchCatalog(textFilter, kindFilter);
     }
 }

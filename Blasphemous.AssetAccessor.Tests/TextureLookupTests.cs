@@ -466,12 +466,42 @@ internal sealed class FakeAssetRuntime : IAssetRuntime
     private readonly HashSet<UnityEngine.Object> _dead =
         new HashSet<UnityEngine.Object>(ReferenceComparer<UnityEngine.Object>.Instance);
     private readonly List<RuntimeVisual> _extraDiscoveries = new List<RuntimeVisual>();
+    private readonly List<FakeAudioBank> _audioBanks = new List<FakeAudioBank>();
 
     public int DiscoveryCalls { get; private set; }
     public int LivenessCalls { get; private set; }
+    public int AudioDiscoveryCalls { get; private set; }
     public int CandidateCount => _textures.Count + _sprites.Count;
     public bool ThrowOnDiscovery { get; set; }
+    public bool ThrowOnAudioDiscovery { get; set; }
+    public bool ReturnNullOnAudioDiscovery { get; set; }
     public bool ThrowOnLiveness { get; set; }
+
+    public FakeAudioBank AddAudioBank(string name)
+    {
+        FakeAudioBank bank = new FakeAudioBank(name);
+        _audioBanks.Add(bank);
+        return bank;
+    }
+
+    public void AddAudioEvent(
+        FakeAudioBank bank,
+        string eventPath,
+        string eventId,
+        AudioEventMetadata metadata)
+    {
+        if (!_audioBanks.Contains(bank))
+        {
+            throw new InvalidOperationException("The audio bank is not loaded.");
+        }
+
+        bank.Events.Add(new RuntimeAudioEvent(eventPath, eventId, bank.Generation, metadata));
+    }
+
+    public void RemoveAudioBank(FakeAudioBank bank)
+    {
+        _audioBanks.Remove(bank);
+    }
 
     public Texture2D AddTexture(string name)
     {
@@ -503,6 +533,29 @@ internal sealed class FakeAssetRuntime : IAssetRuntime
         _sprites.Clear();
         _dead.Clear();
         _extraDiscoveries.Clear();
+        _audioBanks.Clear();
+    }
+
+    public RuntimeAudioEvent[] DiscoverAudioEvents()
+    {
+        AudioDiscoveryCalls++;
+        if (ThrowOnAudioDiscovery)
+        {
+            throw new InvalidOperationException("audio discovery failed");
+        }
+
+        if (ReturnNullOnAudioDiscovery)
+        {
+            return null!;
+        }
+
+        List<RuntimeAudioEvent> results = new List<RuntimeAudioEvent>();
+        foreach (FakeAudioBank bank in _audioBanks)
+        {
+            results.AddRange(bank.Events);
+        }
+
+        return results.ToArray();
     }
 
     public RuntimeVisual[] DiscoverVisuals()
@@ -543,6 +596,21 @@ internal sealed class FakeAssetRuntime : IAssetRuntime
 
         return resource is Sprite sprite && _sprites.ContainsKey(sprite) && !_dead.Contains(sprite);
     }
+}
+
+internal sealed class FakeAudioBank
+{
+    public FakeAudioBank(string name)
+    {
+        Name = name;
+        Generation = new object();
+    }
+
+    public string Name { get; }
+
+    public object Generation { get; }
+
+    public List<RuntimeAudioEvent> Events { get; } = new List<RuntimeAudioEvent>();
 }
 
 internal sealed class ReferenceComparer<T> : IEqualityComparer<T>
