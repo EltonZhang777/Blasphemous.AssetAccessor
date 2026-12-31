@@ -18,7 +18,11 @@ set "formatTarget=%~1"
 if defined formatTarget goto :targetReady
 
 set "solutionCount=0"
-for %%F in (*.sln *.slnx) do if exist "%%~fF" (
+for %%F in (*.sln) do if /i "%%~xF"==".sln" if exist "%%~fF" (
+    set /a solutionCount+=1 >nul
+    set "formatTarget=%%~fF"
+)
+for %%F in (*.slnx) do if /i "%%~xF"==".slnx" if exist "%%~fF" (
     set /a solutionCount+=1 >nul
     set "formatTarget=%%~fF"
 )
