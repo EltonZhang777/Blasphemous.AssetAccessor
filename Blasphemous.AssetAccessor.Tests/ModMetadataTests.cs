@@ -44,7 +44,10 @@ public sealed class ModMetadataTests
         CustomAttributeData plugin = FindAttribute(attributes, "BepInEx.BepInPlugin");
         Assert.Equal("Blasphemous.AssetAccessor", (string)plugin.ConstructorArguments[0].Value!);
         Assert.Equal("Asset Accessor", (string)plugin.ConstructorArguments[1].Value!);
-        Assert.Equal("0.1.0", (string)plugin.ConstructorArguments[2].Value!);
+        System.Type modInfoType = ModAssembly.GetType("Blasphemous.AssetAccessor.ModInfo", true)!;
+        string generatedVersion = GetConstant(modInfoType, "MOD_VERSION");
+        Assert.False(string.IsNullOrWhiteSpace(generatedVersion));
+        Assert.Equal(generatedVersion, (string)plugin.ConstructorArguments[2].Value!);
 
         CustomAttributeData dependency = FindAttribute(attributes, "BepInEx.BepInDependency");
         Assert.Equal("Blasphemous.ModdingAPI", (string)dependency.ConstructorArguments[0].Value!);
