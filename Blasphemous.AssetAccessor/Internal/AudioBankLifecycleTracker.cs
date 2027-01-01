@@ -138,6 +138,28 @@ internal sealed class AudioBankLifecycleTracker
         }
     }
 
+    internal bool IsCurrent(AudioBankGeneration generation)
+    {
+        if (generation == null)
+        {
+            return false;
+        }
+
+        lock (_gate)
+        {
+            BankHandleKey key = new BankHandleKey(generation.SystemHandle, generation.BankHandle);
+            AudioBankGeneration committed;
+            if (!_generations.TryGetValue(key, out committed) || !ReferenceEquals(committed, generation))
+            {
+                return false;
+            }
+
+            long unloadEpoch;
+            _unloadEpochs.TryGetValue(key, out unloadEpoch);
+            return unloadEpoch == generation.UnloadEpoch;
+        }
+    }
+
     private struct BankHandleKey : IEquatable<BankHandleKey>
     {
         private readonly IntPtr _systemHandle;

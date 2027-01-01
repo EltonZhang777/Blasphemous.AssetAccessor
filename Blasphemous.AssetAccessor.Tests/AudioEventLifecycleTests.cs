@@ -219,6 +219,8 @@ public sealed class AudioEventLifecycleTests : IDisposable
             typeof(AudioEventMetadata),
             typeof(AudioEventParameterDefinition),
             typeof(AudioEventCapabilities),
+            typeof(AudioPlaybackHandle),
+            typeof(AudioPlaybackState),
         };
 
         foreach (Type type in publicAudioTypes)

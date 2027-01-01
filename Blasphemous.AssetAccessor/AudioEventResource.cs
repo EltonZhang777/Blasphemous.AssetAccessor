@@ -36,6 +36,8 @@ public sealed class AudioEventResource
     /// </summary>
     public string EventPath => RuntimeEvent.EventPath;
 
+    internal AssetAccessorService Owner => _owner;
+
     internal RuntimeAudioEvent RuntimeEvent { get; }
 
     /// <summary>

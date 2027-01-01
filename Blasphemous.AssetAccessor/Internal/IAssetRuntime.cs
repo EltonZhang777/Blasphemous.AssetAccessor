@@ -9,6 +9,31 @@ internal interface IAssetRuntime
     RuntimeAudioEvent[] DiscoverAudioEvents();
 
     bool IsAlive(Object resource);
+
+    bool IsAudioBankGenerationCurrent(object bankGeneration);
+
+    IAudioPlaybackRuntime CreateAudioPlayback(RuntimeAudioEvent audioEvent);
+}
+
+internal interface IAudioPlaybackRuntime
+{
+    void Start();
+
+    void Stop();
+
+    void Pause();
+
+    void Resume();
+
+    RuntimeAudioPlaybackStatus GetStatus();
+
+    void Release();
+}
+
+internal enum RuntimeAudioPlaybackStatus
+{
+    Playing,
+    Stopped,
 }
 
 internal sealed class RuntimeVisual

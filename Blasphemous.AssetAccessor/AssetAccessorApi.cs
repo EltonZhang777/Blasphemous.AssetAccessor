@@ -86,6 +86,28 @@ public static class AssetAccessorApi
     }
 
     /// <summary>
+    /// Creates a new, independent, non-playing managed playback handle for a live audio-event
+    /// resource.
+    /// </summary>
+    /// <remarks>
+    /// Each call creates a separate handle whose lifecycle and state are independent of every
+    /// other handle, including handles created from the same resource. Creation never starts
+    /// playback. A resource whose bank generation has unloaded or reloaded fails with
+    /// <see cref="AssetFailureReason.Unavailable"/>; resolve the event again before creating a
+    /// handle.
+    /// </remarks>
+    /// <param name="resource">A live audio-event resource from the current accessor lifetime.</param>
+    /// <returns>
+    /// A new handle in <see cref="AudioPlaybackState.Created"/>, or a deterministic failure
+    /// result.
+    /// </returns>
+    /// <exception cref="ArgumentNullException"><paramref name="resource"/> is null.</exception>
+    public static AssetResult<AudioPlaybackHandle> CreatePlayback(AudioEventResource resource)
+    {
+        return AssetAccessorService.Current.CreatePlayback(resource);
+    }
+
+    /// <summary>
     /// Enumerates a deterministic snapshot of every addressable live visual resource.
     /// </summary>
     /// <remarks>

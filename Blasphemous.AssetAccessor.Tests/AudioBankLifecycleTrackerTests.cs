@@ -278,4 +278,35 @@ public sealed class AudioBankLifecycleTrackerTests
         Assert.NotSame(first, recovered);
         Assert.Equal(first.UnloadEpoch + 1, recovered.UnloadEpoch);
     }
+
+    [Fact]
+    public void PlaybackGenerationIsCurrentOnlyWhileItsExactCommittedGenerationRemainsLoaded()
+    {
+        IntPtr systemHandle = new IntPtr(0xB00);
+        IntPtr bankHandle = new IntPtr(0xB01);
+        IntPtr[] eventHandles = { new IntPtr(0xB02) };
+        AudioBankLifecycleTracker tracker = new AudioBankLifecycleTracker();
+        tracker.EnsureRegistered(systemHandle, () => RESULT.OK);
+
+        Assert.False(tracker.IsCurrent(null!));
+
+        tracker.BeginDiscovery();
+        AudioBankGeneration pending = tracker.ObserveBank(systemHandle, BankId, bankHandle, eventHandles);
+        Assert.False(tracker.IsCurrent(pending));
+        Assert.True(tracker.CommitDiscovery());
+        Assert.True(tracker.IsCurrent(pending));
+
+        tracker.NotifyBankUnload(systemHandle, bankHandle);
+        Assert.False(tracker.IsCurrent(pending));
+
+        // A reload can reuse both native handles; the old generation must never become current again.
+        tracker.BeginDiscovery();
+        AudioBankGeneration reloaded = tracker.ObserveBank(systemHandle, BankId, bankHandle, eventHandles);
+        Assert.False(tracker.IsCurrent(pending));
+        Assert.False(tracker.IsCurrent(reloaded));
+        Assert.True(tracker.CommitDiscovery());
+        Assert.False(tracker.IsCurrent(pending));
+        Assert.True(tracker.IsCurrent(reloaded));
+        Assert.NotSame(pending, reloaded);
+    }
 }

@@ -29,6 +29,7 @@ internal sealed class AssetAccessorService
     // generation lets a missing event distinguish a never-seen path from a stale resolution.
     private readonly Dictionary<string, RuntimeAudioEvent> _audioResolutions =
         new Dictionary<string, RuntimeAudioEvent>(StringComparer.Ordinal);
+    private readonly List<AudioPlaybackHandle> _playbackHandles = new List<AudioPlaybackHandle>();
     private bool _disposed;
 
     private AssetAccessorService(
@@ -224,6 +225,323 @@ internal sealed class AssetAccessorService
             operation,
             AssetFailureReason.Unavailable,
             "FMOD event '" + resource.Identifier + "' belongs to a bank generation that is no longer loaded.");
+    }
+
+    internal AssetResult<AudioPlaybackHandle> CreatePlayback(AudioEventResource resource)
+    {
+        const string operation = "CreatePlayback";
+        if (resource == null)
+        {
+            string misuse = operation + " requires a non-null audio event resource.";
+            ReportMisuse(misuse);
+            throw new ArgumentNullException(nameof(resource), misuse);
+        }
+
+        AssetFailureReason availability = GetAvailabilityFailure();
+        if (availability != AssetFailureReason.None)
+        {
+            return Failure<AudioPlaybackHandle>(operation, availability, GetAvailabilityDetail());
+        }
+
+        if (!ReferenceEquals(resource.Owner, this))
+        {
+            return Failure<AudioPlaybackHandle>(
+                operation,
+                AssetFailureReason.Unavailable,
+                "The audio event resource belongs to a previous accessor lifetime.");
+        }
+
+        RuntimeAudioEvent runtimeEvent = resource.RuntimeEvent;
+        bool generationCurrent;
+        string checkFailure;
+        if (!TryCheckAudioBankGeneration(runtimeEvent, out generationCurrent, out checkFailure))
+        {
+            return Failure<AudioPlaybackHandle>(operation, AssetFailureReason.BackendFailure, checkFailure);
+        }
+
+        if (!generationCurrent)
+        {
+            return Failure<AudioPlaybackHandle>(
+                operation,
+                AssetFailureReason.Unavailable,
+                GetStalePlaybackDetail(resource.Identifier));
+        }
+
+        IAudioPlaybackRuntime runtimePlayback;
+        try
+        {
+            runtimePlayback = _runtime.CreateAudioPlayback(runtimeEvent);
+        }
+        catch (Exception exception)
+        {
+            if (IsAudioBankGenerationNowUnavailable(runtimeEvent))
+            {
+                return Failure<AudioPlaybackHandle>(
+                    operation,
+                    AssetFailureReason.Unavailable,
+                    GetStalePlaybackDetail(resource.Identifier));
+            }
+
+            return Failure<AudioPlaybackHandle>(
+                operation,
+                AssetFailureReason.BackendFailure,
+                "Audio playback creation failed with " + exception.GetType().Name + ": " + exception.Message);
+        }
+
+        if (runtimePlayback == null)
+        {
+            return Failure<AudioPlaybackHandle>(
+                operation,
+                AssetFailureReason.BackendFailure,
+                "Audio playback creation returned no runtime playback.");
+        }
+
+        AudioPlaybackHandle handle = new AudioPlaybackHandle(this, runtimeEvent, runtimePlayback);
+        _playbackHandles.Add(handle);
+        return AssetResult<AudioPlaybackHandle>.Success(handle);
+    }
+
+    internal AssetResult<AudioPlaybackState> StartPlayback(AudioPlaybackHandle handle)
+    {
+        const string operation = "StartPlayback";
+        EnsurePlaybackHandleNotReleased(handle, operation);
+        AssetFailureReason availability = GetAvailabilityFailure();
+        if (availability != AssetFailureReason.None)
+        {
+            return Failure<AudioPlaybackState>(operation, availability, GetAvailabilityDetail());
+        }
+
+        AssetFailureReason bankFailure;
+        string bankDetail;
+        if (!TryValidatePlaybackBank(handle, out bankFailure, out bankDetail))
+        {
+            return Failure<AudioPlaybackState>(operation, bankFailure, bankDetail);
+        }
+
+        if (handle.State != AudioPlaybackState.Created)
+        {
+            return Failure<AudioPlaybackState>(
+                operation,
+                AssetFailureReason.InvalidState,
+                "Start requires a newly created handle; current state is " + handle.State + ".");
+        }
+
+        try
+        {
+            handle.RuntimePlayback.Start();
+        }
+        catch (Exception exception)
+        {
+            return PlaybackBackendFailure<AudioPlaybackState>(
+                operation,
+                handle,
+                "Audio playback start",
+                exception);
+        }
+
+        handle.State = AudioPlaybackState.Playing;
+        return AssetResult<AudioPlaybackState>.Success(handle.State);
+    }
+
+    internal AssetResult<AudioPlaybackState> StopPlayback(AudioPlaybackHandle handle)
+    {
+        const string operation = "StopPlayback";
+        EnsurePlaybackHandleNotReleased(handle, operation);
+        AssetFailureReason availability = GetAvailabilityFailure();
+        if (availability != AssetFailureReason.None)
+        {
+            return Failure<AudioPlaybackState>(operation, availability, GetAvailabilityDetail());
+        }
+
+        AssetFailureReason bankFailure;
+        string bankDetail;
+        if (!TryValidatePlaybackBank(handle, out bankFailure, out bankDetail))
+        {
+            return Failure<AudioPlaybackState>(operation, bankFailure, bankDetail);
+        }
+
+        if (handle.State == AudioPlaybackState.Playing)
+        {
+            AssetFailureReason refreshFailure;
+            string refreshDetail;
+            if (!TryRefreshPlaybackCompletion(handle, out refreshFailure, out refreshDetail))
+            {
+                return Failure<AudioPlaybackState>(operation, refreshFailure, refreshDetail);
+            }
+        }
+
+        if (handle.State != AudioPlaybackState.Playing && handle.State != AudioPlaybackState.Paused)
+        {
+            return Failure<AudioPlaybackState>(
+                operation,
+                AssetFailureReason.InvalidState,
+                "Stop requires a playing or paused handle; current state is " + handle.State + ".");
+        }
+
+        try
+        {
+            handle.RuntimePlayback.Stop();
+        }
+        catch (Exception exception)
+        {
+            return PlaybackBackendFailure<AudioPlaybackState>(
+                operation,
+                handle,
+                "Audio playback stop",
+                exception);
+        }
+
+        handle.State = AudioPlaybackState.Stopped;
+        return AssetResult<AudioPlaybackState>.Success(handle.State);
+    }
+
+    internal AssetResult<AudioPlaybackState> PausePlayback(AudioPlaybackHandle handle)
+    {
+        const string operation = "PausePlayback";
+        EnsurePlaybackHandleNotReleased(handle, operation);
+        AssetFailureReason availability = GetAvailabilityFailure();
+        if (availability != AssetFailureReason.None)
+        {
+            return Failure<AudioPlaybackState>(operation, availability, GetAvailabilityDetail());
+        }
+
+        AssetFailureReason bankFailure;
+        string bankDetail;
+        if (!TryValidatePlaybackBank(handle, out bankFailure, out bankDetail))
+        {
+            return Failure<AudioPlaybackState>(operation, bankFailure, bankDetail);
+        }
+
+        if (handle.State == AudioPlaybackState.Playing)
+        {
+            AssetFailureReason refreshFailure;
+            string refreshDetail;
+            if (!TryRefreshPlaybackCompletion(handle, out refreshFailure, out refreshDetail))
+            {
+                return Failure<AudioPlaybackState>(operation, refreshFailure, refreshDetail);
+            }
+        }
+
+        if (handle.State != AudioPlaybackState.Playing)
+        {
+            return Failure<AudioPlaybackState>(
+                operation,
+                AssetFailureReason.InvalidState,
+                "Pause requires a playing handle; current state is " + handle.State + ".");
+        }
+
+        try
+        {
+            handle.RuntimePlayback.Pause();
+        }
+        catch (Exception exception)
+        {
+            return PlaybackBackendFailure<AudioPlaybackState>(
+                operation,
+                handle,
+                "Audio playback pause",
+                exception);
+        }
+
+        handle.State = AudioPlaybackState.Paused;
+        return AssetResult<AudioPlaybackState>.Success(handle.State);
+    }
+
+    internal AssetResult<AudioPlaybackState> ResumePlayback(AudioPlaybackHandle handle)
+    {
+        const string operation = "ResumePlayback";
+        EnsurePlaybackHandleNotReleased(handle, operation);
+        AssetFailureReason availability = GetAvailabilityFailure();
+        if (availability != AssetFailureReason.None)
+        {
+            return Failure<AudioPlaybackState>(operation, availability, GetAvailabilityDetail());
+        }
+
+        AssetFailureReason bankFailure;
+        string bankDetail;
+        if (!TryValidatePlaybackBank(handle, out bankFailure, out bankDetail))
+        {
+            return Failure<AudioPlaybackState>(operation, bankFailure, bankDetail);
+        }
+
+        if (handle.State != AudioPlaybackState.Paused)
+        {
+            return Failure<AudioPlaybackState>(
+                operation,
+                AssetFailureReason.InvalidState,
+                "Resume requires a paused handle; current state is " + handle.State + ".");
+        }
+
+        try
+        {
+            handle.RuntimePlayback.Resume();
+        }
+        catch (Exception exception)
+        {
+            return PlaybackBackendFailure<AudioPlaybackState>(
+                operation,
+                handle,
+                "Audio playback resume",
+                exception);
+        }
+
+        handle.State = AudioPlaybackState.Playing;
+        return AssetResult<AudioPlaybackState>.Success(handle.State);
+    }
+
+    internal AssetResult<AudioPlaybackState> GetPlaybackState(AudioPlaybackHandle handle)
+    {
+        const string operation = "GetPlaybackState";
+        EnsurePlaybackHandleNotReleased(handle, operation);
+        AssetFailureReason availability = GetAvailabilityFailure();
+        if (availability != AssetFailureReason.None)
+        {
+            return Failure<AudioPlaybackState>(operation, availability, GetAvailabilityDetail());
+        }
+
+        AssetFailureReason bankFailure;
+        string bankDetail;
+        if (!TryValidatePlaybackBank(handle, out bankFailure, out bankDetail))
+        {
+            return Failure<AudioPlaybackState>(operation, bankFailure, bankDetail);
+        }
+
+        if (handle.State == AudioPlaybackState.Playing)
+        {
+            AssetFailureReason refreshFailure;
+            string refreshDetail;
+            if (!TryRefreshPlaybackCompletion(handle, out refreshFailure, out refreshDetail))
+            {
+                return Failure<AudioPlaybackState>(operation, refreshFailure, refreshDetail);
+            }
+        }
+
+        return AssetResult<AudioPlaybackState>.Success(handle.State);
+    }
+
+    internal AssetResult<bool> ReleasePlayback(AudioPlaybackHandle handle)
+    {
+        const string operation = "ReleasePlayback";
+        EnsurePlaybackHandleNotReleased(handle, operation);
+        AssetFailureReason availability = GetAvailabilityFailure();
+        if (availability != AssetFailureReason.None)
+        {
+            return Failure<bool>(operation, availability, GetAvailabilityDetail());
+        }
+
+        string failureDetail;
+        if (ReleasePlaybackCore(handle, out failureDetail))
+        {
+            return AssetResult<bool>.Success(true);
+        }
+
+        if (IsAudioBankGenerationNowUnavailable(handle.RuntimeEvent))
+        {
+            handle.IsReleased = true;
+            return AssetResult<bool>.Success(true);
+        }
+
+        return Failure<bool>(operation, AssetFailureReason.BackendFailure, failureDetail);
     }
 
     internal AssetResult<VisualCatalogEntry[]> GetVisualCatalog()
@@ -736,6 +1054,217 @@ internal sealed class AssetAccessorService
         }
     }
 
+    private void EnsurePlaybackHandleNotReleased(AudioPlaybackHandle handle, string operation)
+    {
+        if (!handle.IsReleased)
+        {
+            return;
+        }
+
+        string misuse = operation + " requires an audio playback handle that has not been released.";
+        ReportMisuse(misuse);
+        throw new ObjectDisposedException("AudioPlaybackHandle", misuse);
+    }
+
+    private bool TryCheckAudioBankGeneration(
+        RuntimeAudioEvent runtimeEvent,
+        out bool current,
+        out string failure)
+    {
+        current = false;
+        failure = null;
+        if (runtimeEvent == null || runtimeEvent.BankGeneration == null)
+        {
+            return true;
+        }
+
+        try
+        {
+            current = _runtime.IsAudioBankGenerationCurrent(runtimeEvent.BankGeneration);
+            return true;
+        }
+        catch (Exception exception)
+        {
+            failure = "Audio bank generation check failed with "
+                + exception.GetType().Name
+                + ": "
+                + exception.Message;
+            return false;
+        }
+    }
+
+    private bool TryValidatePlaybackBank(
+        AudioPlaybackHandle handle,
+        out AssetFailureReason failureReason,
+        out string failureDetail)
+    {
+        failureReason = AssetFailureReason.None;
+        failureDetail = null;
+        bool current;
+        string checkFailure;
+        if (!TryCheckAudioBankGeneration(handle.RuntimeEvent, out current, out checkFailure))
+        {
+            failureReason = AssetFailureReason.BackendFailure;
+            failureDetail = checkFailure;
+            return false;
+        }
+
+        if (!current)
+        {
+            failureReason = AssetFailureReason.Unavailable;
+            failureDetail = GetStalePlaybackDetail(handle.RuntimeEvent.EventPath);
+            return false;
+        }
+
+        return true;
+    }
+
+    private bool IsAudioBankGenerationNowUnavailable(RuntimeAudioEvent runtimeEvent)
+    {
+        bool current;
+        string checkFailure;
+        return TryCheckAudioBankGeneration(runtimeEvent, out current, out checkFailure) && !current;
+    }
+
+    private static string GetStalePlaybackDetail(string identifier)
+    {
+        return "FMOD event '" + identifier + "' belongs to a bank generation that is no longer loaded.";
+    }
+
+    private bool TryRefreshPlaybackCompletion(
+        AudioPlaybackHandle handle,
+        out AssetFailureReason failureReason,
+        out string failureDetail)
+    {
+        failureReason = AssetFailureReason.None;
+        failureDetail = null;
+        if (handle.State != AudioPlaybackState.Playing)
+        {
+            return true;
+        }
+
+        RuntimeAudioPlaybackStatus status;
+        try
+        {
+            status = handle.RuntimePlayback.GetStatus();
+        }
+        catch (Exception exception)
+        {
+            if (IsAudioBankGenerationNowUnavailable(handle.RuntimeEvent))
+            {
+                failureReason = AssetFailureReason.Unavailable;
+                failureDetail = GetStalePlaybackDetail(handle.RuntimeEvent.EventPath);
+                return false;
+            }
+
+            failureReason = AssetFailureReason.BackendFailure;
+            failureDetail = "Audio playback state query failed with "
+                + exception.GetType().Name
+                + ": "
+                + exception.Message;
+            return false;
+        }
+
+        if (status != RuntimeAudioPlaybackStatus.Playing)
+        {
+            handle.State = AudioPlaybackState.Completed;
+        }
+
+        return true;
+    }
+
+    private AssetResult<T> PlaybackBackendFailure<T>(
+        string operation,
+        AudioPlaybackHandle handle,
+        string action,
+        Exception exception)
+    {
+        if (IsAudioBankGenerationNowUnavailable(handle.RuntimeEvent))
+        {
+            return Failure<T>(
+                operation,
+                AssetFailureReason.Unavailable,
+                GetStalePlaybackDetail(handle.RuntimeEvent.EventPath));
+        }
+
+        return Failure<T>(
+            operation,
+            AssetFailureReason.BackendFailure,
+            action + " failed with " + exception.GetType().Name + ": " + exception.Message);
+    }
+
+    private bool ReleasePlaybackCore(AudioPlaybackHandle handle, out string failureDetail)
+    {
+        failureDetail = null;
+        bool current;
+        try
+        {
+            current = _runtime.IsAudioBankGenerationCurrent(handle.RuntimeEvent.BankGeneration);
+        }
+        catch (Exception exception)
+        {
+            failureDetail = "Audio bank generation check failed with "
+                + exception.GetType().Name
+                + ": "
+                + exception.Message;
+            handle.IsReleased = true;
+            return false;
+        }
+
+        if (current)
+        {
+            if (handle.State == AudioPlaybackState.Playing || handle.State == AudioPlaybackState.Paused)
+            {
+                try
+                {
+                    handle.RuntimePlayback.Stop();
+                }
+                catch (Exception exception)
+                {
+                    string stopFailure = "Audio playback stop failed with "
+                        + exception.GetType().Name
+                        + ": "
+                        + exception.Message;
+                    bool stillCurrent;
+                    string checkFailure;
+                    if (!TryCheckAudioBankGeneration(handle.RuntimeEvent, out stillCurrent, out checkFailure))
+                    {
+                        failureDetail = stopFailure + " " + checkFailure;
+                        return false;
+                    }
+
+                    if (!stillCurrent)
+                    {
+                        handle.IsReleased = true;
+                        return true;
+                    }
+
+                    // Keep ownership of the still-current native instance so a later Release can
+                    // retry Stop. Releasing after a failed Stop would violate the stop-before-release
+                    // contract.
+                    failureDetail = stopFailure;
+                    return false;
+                }
+            }
+
+            try
+            {
+                handle.RuntimePlayback.Release();
+            }
+            catch (Exception exception)
+            {
+                string releaseFailure = "Audio playback release failed with "
+                    + exception.GetType().Name
+                    + ": "
+                    + exception.Message;
+                failureDetail = failureDetail == null ? releaseFailure : failureDetail + " " + releaseFailure;
+            }
+        }
+
+        handle.IsReleased = true;
+        return failureDetail == null;
+    }
+
     private AssetFailureReason GetAvailabilityFailure()
     {
         if (!_preparedForUse || _disposed)
@@ -872,6 +1401,30 @@ internal sealed class AssetAccessorService
     private void DisposeCore()
     {
         _disposed = true;
+        AudioPlaybackHandle[] handles = _playbackHandles.ToArray();
+        foreach (AudioPlaybackHandle handle in handles)
+        {
+            if (handle.IsReleased)
+            {
+                continue;
+            }
+
+            try
+            {
+                string ignored;
+                ReleasePlaybackCore(handle, out ignored);
+            }
+            catch
+            {
+                // Disposal must release every managed handle even if native cleanup misbehaves.
+            }
+            finally
+            {
+                handle.IsReleased = true;
+            }
+        }
+
+        _playbackHandles.Clear();
         _visualCache.Clear();
         _unavailableVisuals.Clear();
         _audioResolutions.Clear();

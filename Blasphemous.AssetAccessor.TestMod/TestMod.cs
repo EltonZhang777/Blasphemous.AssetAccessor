@@ -46,6 +46,7 @@ internal sealed partial class TestMod : BlasMod
     protected override void OnUpdate()
     {
         UpdateAudioSmoke();
+        UpdatePlaybackSmoke();
 
         if (_overlayRoot != null)
         {
@@ -99,6 +100,7 @@ internal sealed partial class TestMod : BlasMod
 
     protected override void OnDispose()
     {
+        DisposePlaybackSmoke();
         DisposeAudioSmoke();
 
         if (_overlayRoot != null)

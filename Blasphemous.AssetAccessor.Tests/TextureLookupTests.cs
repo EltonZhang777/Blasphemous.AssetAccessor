@@ -467,15 +467,23 @@ internal sealed class FakeAssetRuntime : IAssetRuntime
         new HashSet<UnityEngine.Object>(ReferenceComparer<UnityEngine.Object>.Instance);
     private readonly List<RuntimeVisual> _extraDiscoveries = new List<RuntimeVisual>();
     private readonly List<FakeAudioBank> _audioBanks = new List<FakeAudioBank>();
+    private readonly List<FakeAudioPlayback> _playbacks = new List<FakeAudioPlayback>();
 
     public int DiscoveryCalls { get; private set; }
     public int LivenessCalls { get; private set; }
     public int AudioDiscoveryCalls { get; private set; }
+    public int AudioBankGenerationCheckCalls { get; private set; }
+    public int CreateAudioPlaybackCalls { get; private set; }
     public int CandidateCount => _textures.Count + _sprites.Count;
     public bool ThrowOnDiscovery { get; set; }
     public bool ThrowOnAudioDiscovery { get; set; }
     public bool ReturnNullOnAudioDiscovery { get; set; }
     public bool ThrowOnLiveness { get; set; }
+    public bool ThrowOnAudioBankGenerationCheck { get; set; }
+    public bool ThrowOnCreateAudioPlayback { get; set; }
+    public bool ReturnNullOnCreateAudioPlayback { get; set; }
+    public Action? OnCreateAudioPlayback { get; set; }
+    public FakeAudioPlayback[] Playbacks => _playbacks.ToArray();
 
     public FakeAudioBank AddAudioBank(string name)
     {
@@ -596,6 +604,44 @@ internal sealed class FakeAssetRuntime : IAssetRuntime
 
         return resource is Sprite sprite && _sprites.ContainsKey(sprite) && !_dead.Contains(sprite);
     }
+
+    public bool IsAudioBankGenerationCurrent(object bankGeneration)
+    {
+        AudioBankGenerationCheckCalls++;
+        if (ThrowOnAudioBankGenerationCheck)
+        {
+            throw new InvalidOperationException("audio bank generation check failed");
+        }
+
+        foreach (FakeAudioBank bank in _audioBanks)
+        {
+            if (ReferenceEquals(bank.Generation, bankGeneration))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public IAudioPlaybackRuntime CreateAudioPlayback(RuntimeAudioEvent audioEvent)
+    {
+        CreateAudioPlaybackCalls++;
+        OnCreateAudioPlayback?.Invoke();
+        if (ThrowOnCreateAudioPlayback)
+        {
+            throw new InvalidOperationException("audio playback creation failed");
+        }
+
+        if (ReturnNullOnCreateAudioPlayback)
+        {
+            return null!;
+        }
+
+        FakeAudioPlayback playback = new FakeAudioPlayback(audioEvent);
+        _playbacks.Add(playback);
+        return playback;
+    }
 }
 
 internal sealed class FakeAudioBank
@@ -611,6 +657,147 @@ internal sealed class FakeAudioBank
     public object Generation { get; }
 
     public List<RuntimeAudioEvent> Events { get; } = new List<RuntimeAudioEvent>();
+}
+
+internal sealed class FakeAudioPlayback : IAudioPlaybackRuntime
+{
+    public FakeAudioPlayback(RuntimeAudioEvent audioEvent)
+    {
+        Event = audioEvent;
+    }
+
+    public RuntimeAudioEvent Event { get; }
+
+    public bool IsPlaying { get; private set; }
+    public bool IsPaused { get; private set; }
+    public bool IsReleased { get; private set; }
+    public int StartCalls { get; private set; }
+    public int StopCalls { get; private set; }
+    public int PauseCalls { get; private set; }
+    public int ResumeCalls { get; private set; }
+    public int StatusCalls { get; private set; }
+    public int ReleaseCalls { get; private set; }
+    public bool ThrowOnStart { get; set; }
+    public bool ThrowOnStop { get; set; }
+    public bool ThrowOnPause { get; set; }
+    public bool ThrowOnResume { get; set; }
+    public bool ThrowOnStatus { get; set; }
+    public bool ThrowOnRelease { get; set; }
+    public Action<string>? OnNativeCall { get; set; }
+    public List<string> Calls { get; } = new List<string>();
+
+    public void Start()
+    {
+        StartCalls++;
+        Calls.Add("start");
+        EnsureNotReleased();
+        OnNativeCall?.Invoke("start");
+        if (ThrowOnStart)
+        {
+            throw new InvalidOperationException("audio playback start failed");
+        }
+
+        IsPlaying = true;
+    }
+
+    public void Stop()
+    {
+        StopCalls++;
+        Calls.Add("stop");
+        EnsureNotReleased();
+        OnNativeCall?.Invoke("stop");
+        if (ThrowOnStop)
+        {
+            throw new InvalidOperationException("audio playback stop failed");
+        }
+
+        IsPlaying = false;
+        IsPaused = false;
+    }
+
+    public void Pause()
+    {
+        PauseCalls++;
+        Calls.Add("pause");
+        EnsureNotReleased();
+        OnNativeCall?.Invoke("pause");
+        if (ThrowOnPause)
+        {
+            throw new InvalidOperationException("audio playback pause failed");
+        }
+
+        if (!IsPlaying)
+        {
+            throw new InvalidOperationException("audio playback is not playing");
+        }
+
+        IsPaused = true;
+    }
+
+    public void Resume()
+    {
+        ResumeCalls++;
+        Calls.Add("resume");
+        EnsureNotReleased();
+        OnNativeCall?.Invoke("resume");
+        if (ThrowOnResume)
+        {
+            throw new InvalidOperationException("audio playback resume failed");
+        }
+
+        if (!IsPlaying || !IsPaused)
+        {
+            throw new InvalidOperationException("audio playback is not paused");
+        }
+
+        IsPaused = false;
+    }
+
+    public RuntimeAudioPlaybackStatus GetStatus()
+    {
+        StatusCalls++;
+        Calls.Add("status");
+        EnsureNotReleased();
+        OnNativeCall?.Invoke("status");
+        if (ThrowOnStatus)
+        {
+            throw new InvalidOperationException("audio playback status failed");
+        }
+
+        return IsPlaying ? RuntimeAudioPlaybackStatus.Playing : RuntimeAudioPlaybackStatus.Stopped;
+    }
+
+    public void Release()
+    {
+        ReleaseCalls++;
+        Calls.Add("release");
+        EnsureNotReleased();
+        OnNativeCall?.Invoke("release");
+        if (ThrowOnRelease)
+        {
+            throw new InvalidOperationException("audio playback release failed");
+        }
+
+        IsReleased = true;
+        IsPlaying = false;
+        IsPaused = false;
+    }
+
+    public void CompleteNaturally()
+    {
+        if (IsPlaying && !IsPaused)
+        {
+            IsPlaying = false;
+        }
+    }
+
+    private void EnsureNotReleased()
+    {
+        if (IsReleased)
+        {
+            throw new InvalidOperationException("audio playback has already been released");
+        }
+    }
 }
 
 internal sealed class ReferenceComparer<T> : IEqualityComparer<T>

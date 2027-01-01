@@ -159,4 +159,72 @@ internal sealed class UnityAssetRuntime : IAssetRuntime
         return resource != null;
     }
 
+    public bool IsAudioBankGenerationCurrent(object bankGeneration)
+    {
+        AudioBankGeneration generation = bankGeneration as AudioBankGeneration;
+        return generation != null && UnityAudioBankLifecycle.Tracker.IsCurrent(generation);
+    }
+
+    public IAudioPlaybackRuntime CreateAudioPlayback(RuntimeAudioEvent audioEvent)
+    {
+        if (audioEvent == null)
+        {
+            throw new ArgumentNullException(nameof(audioEvent));
+        }
+
+        AudioBankGeneration generation = audioEvent.BankGeneration as AudioBankGeneration;
+        if (generation == null)
+        {
+            throw new InvalidOperationException(
+                "The audio event does not belong to a tracked FMOD bank generation.");
+        }
+
+        if (!UnityAudioBankLifecycle.Tracker.IsCurrent(generation))
+        {
+            throw new InvalidOperationException(
+                "The audio event's FMOD bank generation is no longer loaded.");
+        }
+
+        if (!(audioEvent.EventIdentity is Guid))
+        {
+            throw new InvalidOperationException("The audio event has no FMOD event identity.");
+        }
+
+        FMOD.Studio.System studioSystem = FMODUnity.RuntimeManager.StudioSystem;
+        if (!studioSystem.isValid())
+        {
+            throw new InvalidOperationException("The FMOD Studio system is not available.");
+        }
+
+        EventDescription description;
+        RESULT result = studioSystem.getEventByID((Guid)audioEvent.EventIdentity, out description);
+        if (result != RESULT.OK)
+        {
+            throw new InvalidOperationException(
+                "FMOD Studio could not resolve the event description (result " + result + ").");
+        }
+
+        if (description.handle == IntPtr.Zero || !description.isValid())
+        {
+            throw new InvalidOperationException(
+                "FMOD Studio returned an invalid event description for playback.");
+        }
+
+        EventInstance instance;
+        result = description.createInstance(out instance);
+        if (result != RESULT.OK)
+        {
+            throw new InvalidOperationException(
+                "FMOD Studio could not create an event instance (result " + result + ").");
+        }
+
+        if (!instance.hasHandle())
+        {
+            throw new InvalidOperationException(
+                "FMOD Studio returned an event instance without a native handle.");
+        }
+
+        return new UnityAudioPlayback(generation, instance);
+    }
+
 }
